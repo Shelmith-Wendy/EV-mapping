@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <link rel="stylesheet" href="vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="styles.css?v=11" />
+  <link rel="stylesheet" href="styles.css?v=12" />
 </head>
 <body>
   <div class="frame">
@@ -24,6 +24,7 @@
       <div class="manufacturer-picker" id="manufacturer-picker" hidden></div>
       <div class="toggles" id="type-toggles" role="group" aria-label="Station type"></div>
       <div class="toggles" id="candidate-toggle" role="group" aria-label="TVS candidates" hidden></div>
+      <section class="kpi-panel" id="kpi-table" aria-label="KPI breakdown" hidden></section>
     </header>
 
     <div id="workspace" class="workspace is-merge" aria-live="polite"></div>
@@ -33,6 +34,6 @@
   <script src="vendor/maplibre-gl.js"></script>
   <script src="vendor/leaflet-maplibre-gl.js"></script>
   <script src="vendor/chart.umd.min.js"></script>
-  <script src="app.js?v=14"></script>
+  <script src="app.js?v=16"></script>
 </body>
 </html>

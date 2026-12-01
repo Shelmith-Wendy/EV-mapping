@@ -153,16 +153,19 @@ function chartHeight(rowCount) {
   return Math.max(160, rowCount * 42);
 }
 
-function barColors(labels, baseColor, selectedLabel, isOperator = false) {
+function barColors(ids, baseColor, selectedIds, isOperator = false) {
+  const selected = selectedIds instanceof Set
+    ? selectedIds
+    : new Set(Array.isArray(selectedIds) ? selectedIds : selectedIds ? [selectedIds] : []);
   if (isOperator) {
-    return labels.map((label) => {
-      const color = operatorMeta(label).color;
-      if (!selectedLabel) return color;
-      return label === selectedLabel ? color : `${color}66`;
+    return ids.map((id) => {
+      const color = operatorMeta(id).color;
+      if (!selected.size) return color;
+      return selected.has(id) ? color : `${color}66`;
     });
   }
-  if (!selectedLabel) return labels.map(() => baseColor);
-  return labels.map((label) => (label === selectedLabel ? baseColor : `${baseColor}66`));
+  if (!selected.size) return ids.map(() => baseColor);
+  return ids.map((id) => (selected.has(id) ? baseColor : `${baseColor}66`));
 }
 
 function chartOptions(onBarClick) {
@@ -206,14 +209,14 @@ function stackValue(count) {
   return count > 0 ? count : null;
 }
 
-function buildDatasets(ids, rows, selectedId, stationType, stationTypes, isOperator = false) {
+function buildDatasets(ids, rows, selectedIds, stationType, stationTypes, isOperator = false) {
   if (stationType === "all") {
     return stationTypes.map((typeName) => {
       const meta = typeMeta(typeName);
       return {
         label: meta.label,
         data: rows.map((row) => stackValue(row[`${typeName}_count`] || 0)),
-        backgroundColor: barColors(ids, meta.color, selectedId, isOperator),
+        backgroundColor: barColors(ids, meta.color, selectedIds, isOperator),
         borderRadius: 4,
         minBarLength: 6,
         categoryPercentage: 0.72,
@@ -225,7 +228,7 @@ function buildDatasets(ids, rows, selectedId, stationType, stationTypes, isOpera
   return [{
     label: meta.label,
     data: rows.map((row) => countOf(row, stationType)),
-    backgroundColor: barColors(ids, meta.color, selectedId, isOperator),
+    backgroundColor: barColors(ids, meta.color, selectedIds, isOperator),
     borderRadius: 4,
     minBarLength: 6,
     categoryPercentage: 0.72,
@@ -233,18 +236,19 @@ function buildDatasets(ids, rows, selectedId, stationType, stationTypes, isOpera
   }];
 }
 
-function drawBarChart({ canvas, box, chartRef, rows, labelKey, selectedLabel, onBarClick, stationType, stationTypes }) {
-  const ids = rows.map((row) => row[labelKey]);
-  const labels = rows.map((row) => unitDisplayName(row, labelKey));
+function drawBarChart({ canvas, box, chartRef, rows, labelKey, idFn, labelFn, selectedIds, selectedLabel, onBarClick, stationType, stationTypes }) {
+  const ids = idFn ? rows.map(idFn) : rows.map((row) => row[labelKey]);
+  const labels = labelFn ? rows.map(labelFn) : rows.map((row) => unitDisplayName(row, labelKey));
+  const selection = selectedIds ?? selectedLabel;
   box.style.height = `${chartHeight(rows.length)}px`;
   if (chartRef.chart) chartRef.chart.destroy();
   chartRef.chart = new Chart(canvas, {
     type: "bar",
     data: {
       labels,
-      datasets: buildDatasets(ids, rows, selectedLabel, stationType, stationTypes, labelKey === "operator"),
+      datasets: buildDatasets(ids, rows, selection, stationType, stationTypes, labelKey === "operator"),
     },
-    options: chartOptions((index) => onBarClick(ids[index])),
+    options: chartOptions((index) => setTimeout(() => onBarClick(ids[index], rows[index]), 0)),
   });
   requestAnimationFrame(() => chartRef.chart?.resize());
 }
@@ -647,20 +651,23 @@ function filteredStations(panel) {
   let stations = panel.bundles.flatMap((bundle) => bundle.stations);
   stations = stations.filter((station) => stationType === "all" || station.station_type === stationType);
   stations = stations.filter((station) => matchesManufacturer(station));
-  if (panel.selectedSecondary) {
-    const { regionId, primary, secondary, secondaryTier } = panel.selectedSecondary;
-    const primaryTier = panel.bundles.find((bundle) => bundle.config.region_id === regionId).config.tiers[0];
-    return stations.filter(
-      (station) =>
-        station.region_id === regionId &&
-        station[primaryTier] === primary &&
-        station[secondaryTier] === secondary
+  if (panel.selectedSecondaries.length) {
+    return stations.filter((station) =>
+      panel.selectedSecondaries.some(({ regionId, primary, secondary, secondaryTier }) => {
+        const bundle = panel.bundles.find((b) => b.config.region_id === regionId);
+        const primaryTier = bundle.config.tiers[0];
+        return station.region_id === regionId &&
+          station[primaryTier] === primary &&
+          station[secondaryTier] === secondary;
+      })
     );
   }
-  if (panel.selectedPrimary) {
-    const { regionId, primary, primaryTier } = panel.selectedPrimary;
-    return stations.filter(
-      (station) => station.region_id === regionId && station[primaryTier] === primary
+  if (panel.selectedPrimaries.length) {
+    return stations.filter((station) =>
+      panel.selectedPrimaries.some(
+        ({ regionId, primary, primaryTier }) =>
+          station.region_id === regionId && station[primaryTier] === primary
+      )
     );
   }
   return stations;
@@ -685,6 +692,16 @@ function featureBounds(panel, regionId, primaryTier, primaryName) {
     if (feature) return L.geoJSON(feature).getBounds();
   }
   return null;
+}
+
+function selectedPrimaryBounds(panel) {
+  if (!panel.selectedPrimaries.length) return null;
+  let bounds = null;
+  for (const { regionId, primary, primaryTier } of panel.selectedPrimaries) {
+    const b = featureBounds(panel, regionId, primaryTier, primary);
+    if (b) bounds = bounds ? bounds.extend(b) : b;
+  }
+  return bounds;
 }
 
 function fitToStationPoints(map, stations) {
@@ -783,16 +800,15 @@ function fitMapToSelection(panel) {
     panel.map.fitBounds(bounds, { animate: false, padding: [56, 56], maxZoom: 14 });
     return;
   }
-  if (panel.selectedSecondary) {
+  if (panel.selectedSecondaries.length) {
     const stations = filteredStations(panel);
     if (stations.length) {
       fitToStationPoints(panel.map, stations);
       return;
     }
   }
-  if (panel.selectedPrimary) {
-    const { regionId, primary, primaryTier } = panel.selectedPrimary;
-    const bounds = featureBounds(panel, regionId, primaryTier, primary);
+  if (panel.selectedPrimaries.length) {
+    const bounds = selectedPrimaryBounds(panel);
     if (bounds) {
       panel.map.fitBounds(bounds, { animate: false, padding: [10, 10] });
       return;
@@ -835,9 +851,9 @@ function drawBoundaries(panel) {
       const primaryTier = bundle.config.tiers[0];
       const name = feature.properties[primaryTier];
       const entry = byKey.get(`${regionId}:${name}`);
-      const selected =
-        panel.selectedPrimary?.regionId === regionId &&
-        panel.selectedPrimary?.primary === name;
+      const selected = panel.selectedPrimaries.some(
+        (sel) => sel.regionId === regionId && sel.primary === name
+      );
       if (isSwapOverlay(bundle)) {
         return {
           fillColor: "#090d16",
@@ -846,7 +862,7 @@ function drawBoundaries(panel) {
           weight: 1,
         };
       }
-      return unitStyle(entry?.row, selected, Boolean(panel.selectedPrimary), stationType);
+      return unitStyle(entry?.row, selected, panel.selectedPrimaries.length > 0, stationType);
     },
     onEachFeature(feature, layer) {
       const regionId = feature.properties.region_id;
@@ -867,7 +883,7 @@ function drawBoundaries(panel) {
         layer.setStyle({ weight: 2.5, color: "#f8fafc", opacity: 1 });
       });
       layer.on("mouseout", () => {
-        if (panel.selectedPrimary?.regionId === regionId && panel.selectedPrimary?.primary === name) {
+        if (panel.selectedPrimaries.some((sel) => sel.regionId === regionId && sel.primary === name)) {
           layer.setStyle({ weight: 2.5, color: SELECTED, opacity: 1 });
           return;
         }
@@ -915,11 +931,14 @@ function drawStations(panel) {
 
 function filteredCandidates(panel) {
   if (!app.showCandidates) return [];
-  if (app.stationType !== "all" && app.stationType !== "swap_station") return [];
   let rows = panel.bundles.flatMap((bundle) => bundle.candidates || []);
-  if (panel.selectedPrimary) {
-    const { regionId, primary, primaryTier } = panel.selectedPrimary;
-    rows = rows.filter((row) => row.region_id === regionId && row[primaryTier] === primary);
+  if (panel.selectedPrimaries.length) {
+    rows = rows.filter((row) =>
+      panel.selectedPrimaries.some(
+        ({ regionId, primary, primaryTier }) =>
+          row.region_id === regionId && row[primaryTier] === primary
+      )
+    );
   }
   return rows;
 }
@@ -1009,8 +1028,7 @@ function refreshLegend(panel) {
     return;
   }
   const stationTypes = unionStationTypes(panel.bundles.map((bundle) => bundle.config));
-  const typeAllows = app.stationType === "all" || app.stationType === "swap_station";
-  const showCandidates = typeAllows && app.showCandidates
+  const showCandidates = app.showCandidates
     && panel.bundles.some((bundle) => bundle.candidates?.length);
   const candidateItem = showCandidates
     ? `<li><span class="swatch swatch-candidate"></span> TVS candidate</li>`
@@ -1019,14 +1037,17 @@ function refreshLegend(panel) {
 }
 
 function secondaryRowsFor(panel, bundle) {
-  if (!panel.selectedPrimary) return [];
-  if (panel.selectedPrimary.regionId !== bundle.config.region_id) return [];
+  const regionId = bundle.config.region_id;
   const primaryTier = bundle.config.tiers[0];
   const secondaryTier = bundle.config.tiers[1];
   if (!secondaryTier) return [];
+  const selectedSet = new Set(
+    panel.selectedPrimaries.filter((s) => s.regionId === regionId).map((s) => s.primary)
+  );
+  if (!selectedSet.size) return [];
   return sortedRows(
     filteredSecondarySummary(bundle).filter(
-      (row) => row[primaryTier] === panel.selectedPrimary.primary
+      (row) => selectedSet.has(row[primaryTier])
     ),
     app.stationType
   );
@@ -1038,20 +1059,21 @@ function updateChartHeaders(panel, bundle, secondaryRows) {
   const secondaryTier = bundle.config.tiers[1];
   const clearPrimary = panel.root.querySelector(`[data-clear-primary="${regionId}"]`);
   const primaryHint = panel.root.querySelector(`[data-primary-hint="${regionId}"]`);
-  const selectedHere =
-    panel.selectedPrimary?.regionId === regionId ? panel.selectedPrimary.primary : null;
+  const selectedHereArr = panel.selectedPrimaries.filter((s) => s.regionId === regionId);
+  const selectedHere = selectedHereArr.length === 1 ? selectedHereArr[0].primary : null;
+  const hasSelectionHere = selectedHereArr.length > 0;
 
-  if (clearPrimary) clearPrimary.hidden = !selectedHere;
+  if (clearPrimary) clearPrimary.hidden = !hasSelectionHere;
   if (primaryHint) {
-    const selectedRow = selectedHere
-      ? bundle.primarySummary.find((row) => row[primaryTier] === selectedHere)
-      : null;
-    const selectedLabel = selectedHere
-      ? unitDisplayName(selectedRow, primaryTier, selectedHere)
-      : null;
-    primaryHint.textContent = selectedLabel
-      ? `${selectedLabel} selected`
-      : `Click a ${primaryTier} to drill down`;
+    if (selectedHereArr.length > 1) {
+      primaryHint.textContent = `${selectedHereArr.length} ${tierTitle(primaryTier, { plural: true })} selected — click to deselect`;
+    } else if (selectedHere) {
+      const selectedRow = bundle.primarySummary.find((row) => row[primaryTier] === selectedHere);
+      const selectedLabel = unitDisplayName(selectedRow, primaryTier, selectedHere);
+      primaryHint.textContent = `${selectedLabel} selected`;
+    } else {
+      primaryHint.textContent = `Click a ${primaryTier} to drill down`;
+    }
   }
 
   if (!secondaryTier) return;
@@ -1059,28 +1081,32 @@ function updateChartHeaders(panel, bundle, secondaryRows) {
   const clearSecondary = panel.root.querySelector(`[data-clear-secondary="${regionId}"]`);
   const secondaryTitle = panel.root.querySelector(`[data-secondary-title="${regionId}"]`);
   const secondaryHint = panel.root.querySelector(`[data-secondary-hint="${regionId}"]`);
-  if (secondaryBlock) secondaryBlock.hidden = !selectedHere;
-  if (clearSecondary) clearSecondary.hidden = !panel.selectedSecondary || panel.selectedSecondary.regionId !== regionId;
-  if (!selectedHere) return;
-  const selectedTown =
-    panel.selectedSecondary?.regionId === regionId ? panel.selectedSecondary.secondary : null;
-  const selectedPrimaryLabel = unitDisplayName(
-    bundle.primarySummary.find((row) => row[primaryTier] === selectedHere),
-    primaryTier,
-    selectedHere,
-  );
+  if (secondaryBlock) secondaryBlock.hidden = !hasSelectionHere;
+  const selectedSecHere = panel.selectedSecondaries.filter((s) => s.regionId === regionId);
+  if (clearSecondary) clearSecondary.hidden = selectedSecHere.length === 0;
+  if (!hasSelectionHere) return;
+  const selectedTown = selectedSecHere.length === 1 ? selectedSecHere[0].secondary : null;
+  const selectedPrimaryLabel = selectedHere
+    ? unitDisplayName(
+      bundle.primarySummary.find((row) => row[primaryTier] === selectedHere),
+      primaryTier,
+      selectedHere,
+    )
+    : `${selectedHereArr.length} ${tierTitle(primaryTier, { plural: true })}`;
   if (secondaryTitle) {
-    secondaryTitle.textContent = selectedTown
-      ? `${tierTitle(secondaryTier, { plural: true })} · ${selectedTown}`
-      : `${tierTitle(secondaryTier, { plural: true })} · ${selectedPrimaryLabel}`;
+    secondaryTitle.textContent = selectedSecHere.length > 1
+      ? `${tierTitle(secondaryTier, { plural: true })} · ${selectedSecHere.length} selected`
+      : selectedTown
+        ? `${tierTitle(secondaryTier, { plural: true })} · ${selectedTown}`
+        : `${tierTitle(secondaryTier, { plural: true })} · ${selectedPrimaryLabel}`;
   }
   if (!secondaryRows.length) {
     if (secondaryHint) secondaryHint.textContent = "No stations for this filter";
     return;
   }
   if (secondaryHint) {
-    secondaryHint.textContent = selectedTown
-      ? `${tierTitle(secondaryTier)} selected — use Clear to zoom back out`
+    secondaryHint.textContent = selectedSecHere.length
+      ? `${selectedSecHere.length === 1 ? tierTitle(secondaryTier) : `${selectedSecHere.length} ${tierTitle(secondaryTier, { plural: true })}`} selected — use Clear to zoom back out`
       : `Click a ${secondaryTier} to see its stations`;
   }
 }
@@ -1090,8 +1116,8 @@ function drawRegionCharts(panel, bundle) {
   const primaryTier = bundle.config.tiers[0];
   const secondaryTier = bundle.config.tiers[1];
   const stationTypes = bundle.config.station_types;
-  const selectedPrimary =
-    panel.selectedPrimary?.regionId === regionId ? panel.selectedPrimary.primary : null;
+  const selectedPrimariesHere = panel.selectedPrimaries.filter((s) => s.regionId === regionId);
+  const selectedPrimaryIds = new Set(selectedPrimariesHere.map((s) => s.primary));
   const primaryRows = sortedRows(filteredPrimarySummary(bundle), app.stationType);
   const secondaryRows = secondaryRowsFor(panel, bundle);
   updateChartHeaders(panel, bundle, secondaryRows);
@@ -1116,7 +1142,7 @@ function drawRegionCharts(panel, bundle) {
     chartRef: primaryRef,
     rows: primaryRows,
     labelKey: primaryTier,
-    selectedLabel: selectedPrimary,
+    selectedIds: selectedPrimaryIds,
     onBarClick: (name) => selectPrimary(panel, regionId, primaryTier, name),
     stationType: app.stationType,
     stationTypes,
@@ -1126,7 +1152,7 @@ function drawRegionCharts(panel, bundle) {
   const secondaryRef = panel.charts[`secondary:${regionId}`];
   const secondaryCanvas = panel.root.querySelector(`[data-secondary-canvas="${regionId}"]`);
   const secondaryBox = panel.root.querySelector(`[data-secondary-box="${regionId}"]`);
-  if (!selectedPrimary) {
+  if (!selectedPrimariesHere.length) {
     secondaryRef.chart?.destroy();
     secondaryRef.chart = null;
     return;
@@ -1137,16 +1163,21 @@ function drawRegionCharts(panel, bundle) {
     secondaryBox.style.height = "48px";
     return;
   }
-  const selectedSecondary =
-    panel.selectedSecondary?.regionId === regionId ? panel.selectedSecondary.secondary : null;
+  const selectedSecsHere = panel.selectedSecondaries.filter((s) => s.regionId === regionId);
+  const selectedSecondaryIds = new Set(selectedSecsHere.map((s) => `${s.primary}\0${s.secondary}`));
+  const multiPrimary = selectedPrimariesHere.length > 1;
   drawBarChart({
     canvas: secondaryCanvas,
     box: secondaryBox,
     chartRef: secondaryRef,
     rows: secondaryRows,
     labelKey: secondaryTier,
-    selectedLabel: selectedSecondary,
-    onBarClick: (name) => selectSecondary(panel, regionId, primaryTier, selectedPrimary, secondaryTier, name),
+    idFn: (row) => `${row[primaryTier]}\0${row[secondaryTier]}`,
+    labelFn: multiPrimary
+      ? (row) => `${unitDisplayName(row, secondaryTier)} (${unitDisplayName(row, primaryTier)})`
+      : (row) => unitDisplayName(row, secondaryTier),
+    selectedIds: selectedSecondaryIds,
+    onBarClick: (_id, row) => selectSecondary(panel, regionId, primaryTier, row[primaryTier], secondaryTier, row[secondaryTier]),
     stationType: app.stationType,
     stationTypes,
   });
@@ -1210,46 +1241,61 @@ function refreshPanel(panel) {
 
 function selectPrimary(panel, regionId, primaryTier, name) {
   panel.focusedCandidateId = null;
-  if (panel.selectedPrimary?.regionId === regionId && panel.selectedPrimary?.primary === name) {
-    panel.selectedPrimary = null;
-    panel.selectedSecondary = null;
+  const idx = panel.selectedPrimaries.findIndex(
+    (s) => s.regionId === regionId && s.primary === name
+  );
+  if (idx >= 0) {
+    // Deselect: remove from array and clear any secondaries for this primary
+    panel.selectedPrimaries.splice(idx, 1);
+    panel.selectedSecondaries = panel.selectedSecondaries.filter(
+      (s) => !(s.regionId === regionId && s.primary === name)
+    );
   } else {
-    panel.selectedPrimary = { regionId, primary: name, primaryTier };
-    panel.selectedSecondary = null;
+    panel.selectedPrimaries.push({ regionId, primary: name, primaryTier });
+    // Clear secondaries when adding a new primary selection
+    panel.selectedSecondaries = panel.selectedSecondaries.filter(
+      (s) => s.regionId !== regionId
+    );
   }
   refreshPanel(panel);
   updateGlobalStats();
+  renderKpiTable();
 }
 
 function selectSecondary(panel, regionId, primaryTier, primary, secondaryTier, name) {
   panel.focusedCandidateId = null;
-  if (panel.selectedSecondary?.regionId === regionId && panel.selectedSecondary?.secondary === name) {
-    panel.selectedSecondary = null;
+  const idx = panel.selectedSecondaries.findIndex(
+    (s) => s.regionId === regionId && s.primary === primary && s.secondary === name
+  );
+  if (idx >= 0) {
+    panel.selectedSecondaries.splice(idx, 1);
   } else {
-    panel.selectedSecondary = { regionId, primary, secondary: name, secondaryTier };
-    panel.selectedPrimary = { regionId, primary, primaryTier };
+    panel.selectedSecondaries.push({ regionId, primary, secondary: name, secondaryTier });
+    // Ensure the parent primary is selected
+    if (!panel.selectedPrimaries.some((s) => s.regionId === regionId && s.primary === primary)) {
+      panel.selectedPrimaries.push({ regionId, primary, primaryTier });
+    }
   }
   refreshPanel(panel);
   updateGlobalStats();
+  renderKpiTable();
 }
 
 function bindPanelControls(panel) {
   for (const bundle of panel.bundles) {
     const regionId = bundle.config.region_id;
     panel.root.querySelector(`[data-clear-primary="${regionId}"]`)?.addEventListener("click", () => {
-      if (panel.selectedPrimary?.regionId === regionId) {
-        panel.selectedPrimary = null;
-        panel.selectedSecondary = null;
-        refreshPanel(panel);
-        updateGlobalStats();
-      }
+      panel.selectedPrimaries = panel.selectedPrimaries.filter((s) => s.regionId !== regionId);
+      panel.selectedSecondaries = panel.selectedSecondaries.filter((s) => s.regionId !== regionId);
+      refreshPanel(panel);
+      updateGlobalStats();
+      renderKpiTable();
     });
     panel.root.querySelector(`[data-clear-secondary="${regionId}"]`)?.addEventListener("click", () => {
-      if (panel.selectedSecondary?.regionId === regionId) {
-        panel.selectedSecondary = null;
-        refreshPanel(panel);
-        updateGlobalStats();
-      }
+      panel.selectedSecondaries = panel.selectedSecondaries.filter((s) => s.regionId !== regionId);
+      refreshPanel(panel);
+      updateGlobalStats();
+      renderKpiTable();
     });
   }
 }
@@ -1304,7 +1350,7 @@ function regionChartsHtml(bundle, { showRegionTitle }) {
     `<div class="chart-block-head">` +
     `<h2>${escapeHtml(chartLabel)}</h2>` +
     `<p class="chart-hint" data-primary-hint="${regionId}">Click a ${primaryTier} to drill down</p>` +
-    `<button type="button" class="chart-clear" data-clear-primary="${regionId}" hidden>Clear</button>` +
+    `<button type="button" class="chart-clear" data-clear-primary="${regionId}" hidden>Clear selection</button>` +
     `</div>` +
     `<div class="chart-scroll"><div data-primary-box="${regionId}"><canvas data-primary-canvas="${regionId}"></canvas></div></div>` +
     swapNotesHtml +
@@ -1435,8 +1481,8 @@ function mountPanel(panelSpecs, options) {
     candidateLayer: null,
     spacingLinkLayer: null,
     boundaryRenderer: null,
-    selectedPrimary: null,
-    selectedSecondary: null,
+    selectedPrimaries: [],
+    selectedSecondaries: [],
     focusedCandidateId: null,
     localStats: root.querySelector(".panel-stats"),
     resizeObserver: null,
@@ -1463,7 +1509,7 @@ function mountPanel(panelSpecs, options) {
   };
 
   panel.resizeObserver = new ResizeObserver(() => {
-    syncMapViewport(panel, !panel.selectedPrimary && !panel.selectedSecondary);
+    syncMapViewport(panel, !panel.selectedPrimaries.length && !panel.selectedSecondaries.length);
   });
   panel.resizeObserver.observe(mapEl);
 
@@ -1557,6 +1603,7 @@ function renderCandidateToggle() {
     renderCandidateToggle();
     for (const panel of app.panels) refreshPanel(panel);
     updateGlobalStats();
+    renderKpiTable();
   });
 }
 
@@ -1581,12 +1628,13 @@ function renderTypeToggles(stationTypes) {
       renderTypeToggles(unionStationTypes(selectedConfigs()));
       renderManufacturerSelect();
       for (const panel of app.panels) {
-        if (panel.selectedSecondary && !filteredStations(panel).length) {
-          panel.selectedSecondary = null;
+        if (panel.selectedSecondaries.length && !filteredStations(panel).length) {
+          panel.selectedSecondaries = [];
         }
         refreshPanel(panel);
       }
       updateGlobalStats();
+      renderKpiTable();
     });
   });
 }
@@ -1629,6 +1677,7 @@ function renderManufacturerSelect() {
     updateBrand(selectedConfigs());
     for (const panel of app.panels) refreshPanel(panel);
     updateGlobalStats();
+    renderKpiTable();
   });
 }
 
@@ -1674,6 +1723,129 @@ async function renderDashboard() {
     { showLocalStats: false, showRegionTitles: false }
   );
   updateGlobalStats();
+  renderKpiTable();
+}
+
+
+// ---------------------------------------------------------------------------
+// KPI Table (item 2)
+// ---------------------------------------------------------------------------
+
+function kpiTableModel(bundle) {
+  const regionId = bundle.config.region_id;
+  const primaryTier = bundle.config.tiers[0];
+  const secondaryTier = bundle.config.tiers[1];
+  const panel = app.panels[0];
+
+  if (!panel) return { unitHeader: "Region", operators: [], rows: [] };
+
+  const selectedPrimariesHere = panel.selectedPrimaries.filter((s) => s.regionId === regionId);
+  const selectedSecondariesHere = panel.selectedSecondaries.filter((s) => s.regionId === regionId);
+
+  let unitHeader;
+  let units;
+  if (selectedSecondariesHere.length && secondaryTier) {
+    unitHeader = tierTitle(secondaryTier);
+    const multiPrimary = selectedPrimariesHere.length > 1;
+    units = selectedSecondariesHere.map(({ primary, secondary, secondaryTier: st }) => {
+      const props = bundle.secondarySummary.find(
+        (r) => r[primaryTier] === primary && r[st] === secondary
+      );
+      let label = unitDisplayName(props, st, secondary);
+      if (multiPrimary) {
+        const primaryProps = bundle.primarySummary.find((r) => r[primaryTier] === primary);
+        label = `${label} (${unitDisplayName(primaryProps, primaryTier, primary)})`;
+      }
+      return {
+        label,
+        filterFn: (s) => s[primaryTier] === primary && s[st] === secondary,
+      };
+    });
+  } else if (selectedPrimariesHere.length) {
+    unitHeader = tierTitle(primaryTier);
+    units = selectedPrimariesHere.map(({ primary, primaryTier: pt }) => {
+      const props = bundle.primarySummary.find((r) => r[pt] === primary);
+      return {
+        label: unitDisplayName(props, pt, primary),
+        filterFn: (s) => s[pt] === primary,
+      };
+    });
+  } else {
+    unitHeader = "Region";
+    units = [{ label: bundle.config.display_name, filterFn: () => true }];
+  }
+
+  // Same filters as the map: type filter + manufacturer picker.
+  const visible = bundle.stations.filter(
+    (s) => (app.stationType === "all" || s.station_type === app.stationType) && matchesManufacturer(s)
+  );
+  // One column per manufacturer present in the region (just one if the picker is set).
+  const operators = [...new Set(visible.map((s) => s.operator).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b));
+
+  const rows = units.map(({ label, filterFn }) => {
+    const subset = visible.filter(filterFn);
+    const counts = Object.fromEntries(
+      operators.map((op) => [op, subset.filter((s) => s.operator === op).length])
+    );
+    return { label, counts, total: subset.length };
+  });
+  return { unitHeader, operators, rows };
+}
+
+function renderKpiTable() {
+  const root = document.getElementById("kpi-table");
+  if (!root) return;
+  const hide = () => {
+    root.hidden = true;
+    root.innerHTML = "";
+  };
+
+  const configs = selectedConfigs();
+  const bundle = configs.length ? app.regionData.get(configs[0].region_id) : null;
+  if (!bundle) return hide();
+
+  const { unitHeader, operators, rows } = kpiTableModel(bundle);
+  if (!rows.length) return hide();
+
+  // With a single manufacturer the Total column would just repeat it.
+  const single = operators.length === 1;
+  const opHeads = operators.map((op) => `<th class="kpi-th">${escapeHtml(op)}</th>`).join("");
+  const totalHead = single ? "" : `<th class="kpi-th kpi-th-total">Total</th>`;
+  const header =
+    `<tr><th class="kpi-th kpi-th-unit">${escapeHtml(unitHeader)}</th>${opHeads}${totalHead}</tr>`;
+
+  if (rows.every((r) => r.total === 0)) {
+    root.hidden = false;
+    root.innerHTML =
+      `<table class="kpi-table"><thead>${header}</thead><tbody><tr><td class="kpi-empty" ` +
+      `colspan="${operators.length + (single ? 1 : 2)}">No stations for this filter</td></tr></tbody></table>`;
+    return;
+  }
+
+  const cells = (counts, total, extra = "") =>
+    operators.map((op) => `<td class="kpi-td kpi-td-count${extra}">${counts[op]}</td>`).join("") +
+    (single ? "" : `<td class="kpi-td kpi-td-total${extra}">${total}</td>`);
+
+  const body = rows
+    .map(({ label, counts, total }) =>
+      `<tr><td class="kpi-td kpi-td-unit">${escapeHtml(label)}</td>${cells(counts, total)}</tr>`)
+    .join("");
+
+  let totalRow = "";
+  if (rows.length > 1) {
+    const sums = Object.fromEntries(
+      operators.map((op) => [op, rows.reduce((n, r) => n + r.counts[op], 0)])
+    );
+    const grand = rows.reduce((n, r) => n + r.total, 0);
+    totalRow =
+      `<tr class="kpi-total-row"><td class="kpi-td kpi-td-unit kpi-td-sum">Total</td>` +
+      `${cells(sums, grand, " kpi-td-sum")}</tr>`;
+  }
+
+  root.hidden = false;
+  root.innerHTML =
+    `<table class="kpi-table"><thead>${header}</thead><tbody>${body}${totalRow}</tbody></table>`;
 }
 
 async function main() {
