@@ -405,7 +405,7 @@ def main() -> int:
                 "station_types": ["fast_charger", "swap_station"],
                 "data_path": "kenya",
                 "dataset_source": "zeno_arcride_spiro",
-                "dataset_source_label": "Zeno, ARC Ride & Spiro",
+                "dataset_source_label": "Zeno, Spiro, ARC Ride",
             },
             {
                 "region_id": "taipei",
