@@ -1,7 +1,39 @@
 const URL_PARAMS = new URLSearchParams(window.location.search);
 const TYPE_PARAM = URL_PARAMS.get("type");
 const REGION_PARAM = URL_PARAMS.get("region");
-const MANUFACTURER_PARAM = URL_PARAMS.get("manufacturer");
+const MANUFACTURER_PARAM = URL_PARAMS.get("manufacturer") || URL_PARAMS.get("operator");
+
+// Operator colour palette for swap-station overlay
+const OPERATOR_META = {
+  "ARC Ride":  { label: "ARC Ride",  color: "#a78bfa", css: "arc-ride" },
+  "Spiro":     { label: "Spiro",     color: "#38bdf8", css: "spiro" },
+  "Zeno Moto": { label: "Zeno Moto", color: "#4ade80", css: "zeno" },
+};
+const OPERATOR_META_DEFAULT = { label: "Unknown", color: "#94a3b8", css: "muted" };
+
+// Dashboard configuration for the coverage and limits panel
+const COVERAGE_CONFIG = {
+  staleness_warning_days: 60,
+  spiro_map_listed: {
+    count: "[N]",
+    date: "[date]",
+  },
+  primary_chart_label: "mapped locations",
+  capacity_note: "Spiro locations and ARC Ride sites are not capacity-comparable.",
+};
+
+function getCoverageConfig(bundle) {
+  const cfg = bundle?.config || {};
+  return {
+    staleness_warning_days: cfg.staleness_warning_days ?? COVERAGE_CONFIG.staleness_warning_days,
+    spiro_map_listed: {
+      count: cfg.spiro_map_listed?.count ?? COVERAGE_CONFIG.spiro_map_listed.count,
+      date: cfg.spiro_map_listed?.date ?? COVERAGE_CONFIG.spiro_map_listed.date,
+    },
+    primary_chart_label: cfg.primary_chart_label ?? COVERAGE_CONFIG.primary_chart_label,
+    capacity_note: cfg.capacity_note ?? COVERAGE_CONFIG.capacity_note,
+  };
+}
 const MANUFACTURER_ALL = "all";
 const PUBLIC_ROOT = "../data/public";
 const BASEMAP_STYLE = "https://tiles.openfreemap.org/styles/dark";
@@ -52,6 +84,15 @@ function typeMeta(stationType) {
   };
 }
 
+function operatorMeta(name) {
+  return OPERATOR_META[name] || OPERATOR_META_DEFAULT;
+}
+
+function isSwapOverlay(bundleOrConfig) {
+  const cfg = bundleOrConfig?.config || bundleOrConfig;
+  return cfg?.tiers?.[0] === "operator" || cfg?.dataset_source === "arcride_spiro";
+}
+
 function selectedConfig() {
   return app.manifest.regions.find((region) => region.region_id === app.selectedRegionId)
     || app.manifest.regions[0];
@@ -79,6 +120,7 @@ function defaultRegionId(regions) {
     return REGION_PARAM;
   }
   if (regions.some((region) => region.region_id === "kenya")) return "kenya";
+  if (regions.some((region) => region.region_id === "kenya_swap")) return "kenya_swap";
   return regions[0]?.region_id;
 }
 
@@ -111,9 +153,19 @@ function chartHeight(rowCount) {
   return Math.max(160, rowCount * 42);
 }
 
-function barColors(labels, baseColor, selectedLabel) {
-  if (!selectedLabel) return labels.map(() => baseColor);
-  return labels.map((label) => (label === selectedLabel ? baseColor : `${baseColor}66`));
+function barColors(ids, baseColor, selectedIds, isOperator = false) {
+  const selected = selectedIds instanceof Set
+    ? selectedIds
+    : new Set(Array.isArray(selectedIds) ? selectedIds : selectedIds ? [selectedIds] : []);
+  if (isOperator) {
+    return ids.map((id) => {
+      const color = operatorMeta(id).color;
+      if (!selected.size) return color;
+      return selected.has(id) ? color : `${color}66`;
+    });
+  }
+  if (!selected.size) return ids.map(() => baseColor);
+  return ids.map((id) => (selected.has(id) ? baseColor : `${baseColor}66`));
 }
 
 function chartOptions(onBarClick) {
@@ -157,14 +209,14 @@ function stackValue(count) {
   return count > 0 ? count : null;
 }
 
-function buildDatasets(ids, rows, selectedId, stationType, stationTypes) {
+function buildDatasets(ids, rows, selectedIds, stationType, stationTypes, isOperator = false) {
   if (stationType === "all") {
     return stationTypes.map((typeName) => {
       const meta = typeMeta(typeName);
       return {
         label: meta.label,
         data: rows.map((row) => stackValue(row[`${typeName}_count`] || 0)),
-        backgroundColor: barColors(ids, meta.color, selectedId),
+        backgroundColor: barColors(ids, meta.color, selectedIds, isOperator),
         borderRadius: 4,
         minBarLength: 6,
         categoryPercentage: 0.72,
@@ -176,7 +228,7 @@ function buildDatasets(ids, rows, selectedId, stationType, stationTypes) {
   return [{
     label: meta.label,
     data: rows.map((row) => countOf(row, stationType)),
-    backgroundColor: barColors(ids, meta.color, selectedId),
+    backgroundColor: barColors(ids, meta.color, selectedIds, isOperator),
     borderRadius: 4,
     minBarLength: 6,
     categoryPercentage: 0.72,
@@ -184,18 +236,19 @@ function buildDatasets(ids, rows, selectedId, stationType, stationTypes) {
   }];
 }
 
-function drawBarChart({ canvas, box, chartRef, rows, labelKey, selectedLabel, onBarClick, stationType, stationTypes }) {
-  const ids = rows.map((row) => row[labelKey]);
-  const labels = rows.map((row) => unitDisplayName(row, labelKey));
+function drawBarChart({ canvas, box, chartRef, rows, labelKey, idFn, labelFn, selectedIds, selectedLabel, onBarClick, stationType, stationTypes }) {
+  const ids = idFn ? rows.map(idFn) : rows.map((row) => row[labelKey]);
+  const labels = labelFn ? rows.map(labelFn) : rows.map((row) => unitDisplayName(row, labelKey));
+  const selection = selectedIds ?? selectedLabel;
   box.style.height = `${chartHeight(rows.length)}px`;
   if (chartRef.chart) chartRef.chart.destroy();
   chartRef.chart = new Chart(canvas, {
     type: "bar",
     data: {
       labels,
-      datasets: buildDatasets(ids, rows, selectedLabel, stationType, stationTypes),
+      datasets: buildDatasets(ids, rows, selection, stationType, stationTypes, labelKey === "operator"),
     },
-    options: chartOptions((index) => onBarClick(ids[index])),
+    options: chartOptions((index) => setTimeout(() => onBarClick(ids[index], rows[index]), 0)),
   });
   requestAnimationFrame(() => chartRef.chart?.resize());
 }
@@ -314,13 +367,66 @@ function stationPopup(station, bundle) {
   const props = lookupUnitProp(bundle, primaryTier, native);
   const english = unitDisplayName(props || station, primaryTier, native);
   const meta = typeMeta(station.station_type);
-  const mapsLink = station.maps_navigation_url
-    ? `<a href="${station.maps_navigation_url}" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>`
+  const hasCoords = station.final_latitude !== null && station.final_latitude !== undefined
+    && station.final_longitude !== null && station.final_longitude !== undefined;
+  const mapsUrl = station.maps_navigation_url || (hasCoords
+    ? `https://www.google.com/maps/search/?api=1&query=${station.final_latitude},${station.final_longitude}`
+    : "");
+  const mapsLink = mapsUrl
+    ? `<a href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>`
     : "";
   const placeLine = english ? `${meta.label} · ${english}` : meta.label;
   const nativeLine = native && native !== english ? `<span class="unit-native">${native}</span>` : "";
-  const hoursLine = station.hours ? `<span>${station.hours}</span>` : "";
-  return `<strong>${station.name}</strong><span>${placeLine}</span>${nativeLine}${hoursLine}${mapsLink}`;
+  const hoursLine = station.hours ? `<span>${escapeHtml(station.hours)}</span>` : "";
+  const opName = station.operator || "";
+  const oMeta = opName ? operatorMeta(opName) : null;
+  const operatorLine = opName
+    ? `<span class="popup-operator" style="color:${oMeta ? oMeta.color : '#38bdf8'}">${escapeHtml(opName)}</span>`
+    : "";
+  const addr = station.address || station.address_raw || "";
+  const addressLine = addr ? `<span>${escapeHtml(addr)}</span>` : "";
+  const asOf = (station.retrieved_on || station.retrieved_at)
+    ? `<span class="popup-asof">As of ${escapeHtml(station.retrieved_on || station.retrieved_at)}</span>`
+    : "";
+  const verifiedBadge = station.last_verified
+    ? `<span class="popup-verified">✓ Verified (${escapeHtml(station.last_verified)})</span>`
+    : "";
+  const cabinetLine = (station.operator === "ARC Ride" && station.cabinet_count)
+    ? `<span class="popup-cabinets">${escapeHtml(String(station.cabinet_count))} registered cabinets (may include retired units)</span>`
+    : "";
+  return (
+    `<strong>${escapeHtml(station.name)}</strong>` +
+    operatorLine +
+    `<span>${placeLine}</span>` +
+    nativeLine +
+    addressLine +
+    asOf +
+    verifiedBadge +
+    cabinetLine +
+    hoursLine +
+    mapsLink
+  );
+}
+
+function swapStationPopup(station) {
+  const oMeta = operatorMeta(station.operator);
+  const verifiedBadge = station.last_verified
+    ? `<span class="popup-verified">✓ Verified (${escapeHtml(station.last_verified)})</span>`
+    : "";
+  const cabinetLine = (station.operator === "ARC Ride" && station.cabinet_count)
+    ? `<span class="popup-cabinets">${escapeHtml(String(station.cabinet_count))} registered cabinets (may include retired units)</span>`
+    : "";
+  const asOf = station.retrieved_on
+    ? `<span class="popup-asof">As of ${escapeHtml(station.retrieved_on)}</span>`
+    : "";
+  return (
+    `<strong>${escapeHtml(station.name)}</strong>` +
+    `<span class="popup-operator" style="color:${oMeta.color}">${escapeHtml(station.operator)}</span>` +
+    (station.address ? `<span>${escapeHtml(station.address)}</span>` : "") +
+    asOf +
+    verifiedBadge +
+    cabinetLine
+  );
 }
 
 function candidatePopup(station, bundle) {
@@ -333,8 +439,13 @@ function candidatePopup(station, bundle) {
   const nativeLine = native && native !== english && native !== locality
     ? `<span class="unit-native">${escapeHtml(native)}</span>`
     : "";
-  const mapsLink = station.maps_navigation_url
-    ? `<a href="${station.maps_navigation_url}" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>`
+  const hasCoords = station.final_latitude !== null && station.final_latitude !== undefined
+    && station.final_longitude !== null && station.final_longitude !== undefined;
+  const mapsUrl = station.maps_navigation_url || (hasCoords
+    ? `https://www.google.com/maps/search/?api=1&query=${station.final_latitude},${station.final_longitude}`
+    : "");
+  const mapsLink = mapsUrl
+    ? `<a href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>`
     : "";
   const placeLine = place ? `<span>${escapeHtml(place)}</span>` : "";
   return `<strong>${escapeHtml(locality)}</strong><span>TVS candidate</span>${placeLine}${nativeLine}${mapsLink}`;
@@ -471,13 +582,7 @@ function destroyPanels() {
   document.getElementById("workspace").innerHTML = "";
 }
 
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+
 
 function matchesManufacturer(station) {
   if (!app.manufacturer || app.manufacturer === MANUFACTURER_ALL) return true;
@@ -546,20 +651,23 @@ function filteredStations(panel) {
   let stations = panel.bundles.flatMap((bundle) => bundle.stations);
   stations = stations.filter((station) => stationType === "all" || station.station_type === stationType);
   stations = stations.filter((station) => matchesManufacturer(station));
-  if (panel.selectedSecondary) {
-    const { regionId, primary, secondary, secondaryTier } = panel.selectedSecondary;
-    const primaryTier = panel.bundles.find((bundle) => bundle.config.region_id === regionId).config.tiers[0];
-    return stations.filter(
-      (station) =>
-        station.region_id === regionId &&
-        station[primaryTier] === primary &&
-        station[secondaryTier] === secondary
+  if (panel.selectedSecondaries.length) {
+    return stations.filter((station) =>
+      panel.selectedSecondaries.some(({ regionId, primary, secondary, secondaryTier }) => {
+        const bundle = panel.bundles.find((b) => b.config.region_id === regionId);
+        const primaryTier = bundle.config.tiers[0];
+        return station.region_id === regionId &&
+          station[primaryTier] === primary &&
+          station[secondaryTier] === secondary;
+      })
     );
   }
-  if (panel.selectedPrimary) {
-    const { regionId, primary, primaryTier } = panel.selectedPrimary;
-    return stations.filter(
-      (station) => station.region_id === regionId && station[primaryTier] === primary
+  if (panel.selectedPrimaries.length) {
+    return stations.filter((station) =>
+      panel.selectedPrimaries.some(
+        ({ regionId, primary, primaryTier }) =>
+          station.region_id === regionId && station[primaryTier] === primary
+      )
     );
   }
   return stations;
@@ -586,6 +694,16 @@ function featureBounds(panel, regionId, primaryTier, primaryName) {
   return null;
 }
 
+function selectedPrimaryBounds(panel) {
+  if (!panel.selectedPrimaries.length) return null;
+  let bounds = null;
+  for (const { regionId, primary, primaryTier } of panel.selectedPrimaries) {
+    const b = featureBounds(panel, regionId, primaryTier, primary);
+    if (b) bounds = bounds ? bounds.extend(b) : b;
+  }
+  return bounds;
+}
+
 function fitToStationPoints(map, stations) {
   if (stations.length === 1) {
     map.setView([stations[0].final_latitude, stations[0].final_longitude], 13);
@@ -597,17 +715,6 @@ function fitToStationPoints(map, stations) {
   map.fitBounds(bounds.pad(0.35));
 }
 
-function haversineKm(origin, target) {
-  const toRad = (degrees) => degrees * Math.PI / 180;
-  const [lat1, lng1] = origin;
-  const [lat2, lng2] = target;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const h = Math.sin(dLat / 2) ** 2
-    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return 6371 * 2 * Math.asin(Math.sqrt(h));
-}
-
 function candidatePoint(station) {
   return [station.final_latitude, station.final_longitude];
 }
@@ -616,28 +723,23 @@ function candidatePinName(station) {
   return station.locality || station.name || "Candidate";
 }
 
-function formatKm(km) {
-  return `${km.toFixed(1)} km`;
-}
-
 function spacingRows(panel) {
-  const pool = panel.bundles.flatMap((bundle) => bundle.candidates || []);
+  // Read road distances stored in tvs_candidates.json by load_tvs_candidates.py.
+  // Only candidates with both nearest_tvs_id and nearest_tvs_road_m are shown;
+  // sites without saved road distances are silently omitted -- no straight-line fallback.
+  const pool = new Map(
+    panel.bundles.flatMap((bundle) => bundle.candidates || []).map((s) => [s.station_id, s])
+  );
   const rows = [];
   for (const candidate of filteredCandidates(panel)) {
-    let nearest = null;
-    let distanceKm = Infinity;
-    const origin = candidatePoint(candidate);
-    for (const other of pool) {
-      if (other.station_id === candidate.station_id) continue;
-      const distance = haversineKm(origin, candidatePoint(other));
-      if (distance < distanceKm) {
-        distanceKm = distance;
-        nearest = other;
-      }
-    }
-    if (nearest) rows.push({ candidate, nearest, distanceKm });
+    const nearestId = candidate.nearest_tvs_id;
+    const roadM = candidate.nearest_tvs_road_m;
+    if (!nearestId || roadM == null) continue;
+    const nearest = pool.get(nearestId);
+    if (!nearest) continue;
+    rows.push({ candidate, nearest, roadM });
   }
-  rows.sort((a, b) => a.distanceKm - b.distanceKm || candidatePinName(a.candidate).localeCompare(candidatePinName(b.candidate)));
+  rows.sort((a, b) => a.roadM - b.roadM || candidatePinName(a.candidate).localeCompare(candidatePinName(b.candidate)));
   return rows;
 }
 
@@ -646,27 +748,67 @@ function focusedSpacing(panel) {
   return spacingRows(panel).find((row) => row.candidate.station_id === panel.focusedCandidateId) || null;
 }
 
+function formatM(m) {
+  if (m >= 1000) return (m / 1000).toFixed(1) + ' km';
+  return Math.round(m) + ' m';
+}
+
+function decodePolyline6(encoded) {
+  if (!encoded) return [];
+  const coords = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  const length = encoded.length;
+  while (index < length) {
+    let result = 0;
+    let shift = 0;
+    let b;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    const dlat = (result & 1) ? ~(result >> 1) : (result >> 1);
+    lat += dlat;
+    result = 0;
+    shift = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    const dlng = (result & 1) ? ~(result >> 1) : (result >> 1);
+    lng += dlng;
+    coords.push([lat / 1e6, lng / 1e6]);
+  }
+  return coords;
+}
+
+
 function fitMapToSelection(panel) {
   if (!panel.map) return;
   const focused = focusedSpacing(panel);
   if (focused) {
-    const bounds = L.latLngBounds([
+    const polyline6 = focused.candidate.nearest_tvs_polyline6;
+    const routeCoords = polyline6 ? decodePolyline6(polyline6) : [];
+    const points = routeCoords.length ? routeCoords : [
       candidatePoint(focused.candidate),
       candidatePoint(focused.nearest),
-    ]);
+    ];
+    const bounds = L.latLngBounds(points);
     panel.map.fitBounds(bounds, { animate: false, padding: [56, 56], maxZoom: 14 });
     return;
   }
-  if (panel.selectedSecondary) {
+  if (panel.selectedSecondaries.length) {
     const stations = filteredStations(panel);
     if (stations.length) {
       fitToStationPoints(panel.map, stations);
       return;
     }
   }
-  if (panel.selectedPrimary) {
-    const { regionId, primary, primaryTier } = panel.selectedPrimary;
-    const bounds = featureBounds(panel, regionId, primaryTier, primary);
+  if (panel.selectedPrimaries.length) {
+    const bounds = selectedPrimaryBounds(panel);
     if (bounds) {
       panel.map.fitBounds(bounds, { animate: false, padding: [10, 10] });
       return;
@@ -709,14 +851,23 @@ function drawBoundaries(panel) {
       const primaryTier = bundle.config.tiers[0];
       const name = feature.properties[primaryTier];
       const entry = byKey.get(`${regionId}:${name}`);
-      const selected =
-        panel.selectedPrimary?.regionId === regionId &&
-        panel.selectedPrimary?.primary === name;
-      return unitStyle(entry?.row, selected, Boolean(panel.selectedPrimary), stationType);
+      const selected = panel.selectedPrimaries.some(
+        (sel) => sel.regionId === regionId && sel.primary === name
+      );
+      if (isSwapOverlay(bundle)) {
+        return {
+          fillColor: "#090d16",
+          fillOpacity: 0.6,
+          color: "#1e293b",
+          weight: 1,
+        };
+      }
+      return unitStyle(entry?.row, selected, panel.selectedPrimaries.length > 0, stationType);
     },
     onEachFeature(feature, layer) {
       const regionId = feature.properties.region_id;
       const bundle = panel.bundles.find((item) => item.config.region_id === regionId);
+      if (isSwapOverlay(bundle)) return;
       const primaryTier = bundle.config.tiers[0];
       const stationTypes = bundle.config.station_types;
       const name = feature.properties[primaryTier];
@@ -732,7 +883,7 @@ function drawBoundaries(panel) {
         layer.setStyle({ weight: 2.5, color: "#f8fafc", opacity: 1 });
       });
       layer.on("mouseout", () => {
-        if (panel.selectedPrimary?.regionId === regionId && panel.selectedPrimary?.primary === name) {
+        if (panel.selectedPrimaries.some((sel) => sel.regionId === regionId && sel.primary === name)) {
           layer.setStyle({ weight: 2.5, color: SELECTED, opacity: 1 });
           return;
         }
@@ -756,16 +907,22 @@ function drawStations(panel) {
   const positions = jitteredPositions(visible);
   for (const station of visible) {
     const bundle = panel.bundles.find((item) => item.config.region_id === station.region_id);
-    const meta = typeMeta(station.station_type);
+    const useOperatorColor = isSwapOverlay(bundle);
+    const fillColor = useOperatorColor
+      ? operatorMeta(station.operator).color
+      : typeMeta(station.station_type).color;
     const latLng = positions.get(station);
+    const popupContent = isSwapOverlay(bundle)
+      ? swapStationPopup(station)
+      : stationPopup(station, bundle);
     L.circleMarker(latLng, {
       radius: 7,
       color: "#070b14",
       weight: 1,
-      fillColor: meta.color,
+      fillColor,
       fillOpacity: 1,
     })
-      .bindPopup(stationPopup(station, bundle))
+      .bindPopup(popupContent)
       .addTo(panel.stationLayer);
   }
   panel.stationLayer.addTo(panel.map);
@@ -774,11 +931,14 @@ function drawStations(panel) {
 
 function filteredCandidates(panel) {
   if (!app.showCandidates) return [];
-  if (app.stationType !== "all" && app.stationType !== "swap_station") return [];
   let rows = panel.bundles.flatMap((bundle) => bundle.candidates || []);
-  if (panel.selectedPrimary) {
-    const { regionId, primary, primaryTier } = panel.selectedPrimary;
-    rows = rows.filter((row) => row.region_id === regionId && row[primaryTier] === primary);
+  if (panel.selectedPrimaries.length) {
+    rows = rows.filter((row) =>
+      panel.selectedPrimaries.some(
+        ({ regionId, primary, primaryTier }) =>
+          row.region_id === regionId && row[primaryTier] === primary
+      )
+    );
   }
   return rows;
 }
@@ -824,21 +984,20 @@ function drawSpacingLink(panel) {
   panel.spacingLinkLayer = null;
   const focused = focusedSpacing(panel);
   if (!focused || !panel.map) return;
-  const positions = jitteredPositions(candidatesToDraw(panel));
-  const start = positions.get(focused.candidate);
-  const end = positions.get(focused.nearest);
-  if (!start || !end) return;
-  const line = L.polyline([start, end], {
+  const polyline6 = focused.candidate.nearest_tvs_polyline6;
+  if (!polyline6) return;
+  const routeCoords = decodePolyline6(polyline6);
+  if (!routeCoords.length) return;
+  const line = L.polyline(routeCoords, {
     color: "#f8fafc",
-    weight: 3,
+    weight: 3.5,
     opacity: 1,
-    dashArray: "7 7",
     interactive: false,
   });
   panel.spacingLinkLayer = L.layerGroup([
-    L.polyline([start, end], {
+    L.polyline(routeCoords, {
       color: "#070b14",
-      weight: 7,
+      weight: 7.5,
       opacity: 0.85,
       interactive: false,
     }),
@@ -847,12 +1006,29 @@ function drawSpacingLink(panel) {
   if (panel.candidateLayer) panel.candidateLayer.bringToFront();
 }
 
+function swapLegendHtml(bundles) {
+  const operators = new Set();
+  for (const bundle of bundles) {
+    for (const row of bundle.primarySummary || []) {
+      if (row.operator) operators.add(row.operator);
+    }
+  }
+  const opList = operators.size ? [...operators].sort() : ["ARC Ride", "Spiro"];
+  return opList.map((name) => {
+    const meta = operatorMeta(name);
+    return `<li><span class="swatch" style="background:${meta.color}"></span> ${meta.label}</li>`;
+  }).join("");
+}
+
 function refreshLegend(panel) {
   const legend = panel.root.querySelector(".legend");
   if (!legend) return;
+  if (panel.bundles.some(isSwapOverlay)) {
+    legend.innerHTML = swapLegendHtml(panel.bundles);
+    return;
+  }
   const stationTypes = unionStationTypes(panel.bundles.map((bundle) => bundle.config));
-  const typeAllows = app.stationType === "all" || app.stationType === "swap_station";
-  const showCandidates = typeAllows && app.showCandidates
+  const showCandidates = app.showCandidates
     && panel.bundles.some((bundle) => bundle.candidates?.length);
   const candidateItem = showCandidates
     ? `<li><span class="swatch swatch-candidate"></span> TVS candidate</li>`
@@ -861,14 +1037,17 @@ function refreshLegend(panel) {
 }
 
 function secondaryRowsFor(panel, bundle) {
-  if (!panel.selectedPrimary) return [];
-  if (panel.selectedPrimary.regionId !== bundle.config.region_id) return [];
+  const regionId = bundle.config.region_id;
   const primaryTier = bundle.config.tiers[0];
   const secondaryTier = bundle.config.tiers[1];
   if (!secondaryTier) return [];
+  const selectedSet = new Set(
+    panel.selectedPrimaries.filter((s) => s.regionId === regionId).map((s) => s.primary)
+  );
+  if (!selectedSet.size) return [];
   return sortedRows(
     filteredSecondarySummary(bundle).filter(
-      (row) => row[primaryTier] === panel.selectedPrimary.primary
+      (row) => selectedSet.has(row[primaryTier])
     ),
     app.stationType
   );
@@ -880,20 +1059,21 @@ function updateChartHeaders(panel, bundle, secondaryRows) {
   const secondaryTier = bundle.config.tiers[1];
   const clearPrimary = panel.root.querySelector(`[data-clear-primary="${regionId}"]`);
   const primaryHint = panel.root.querySelector(`[data-primary-hint="${regionId}"]`);
-  const selectedHere =
-    panel.selectedPrimary?.regionId === regionId ? panel.selectedPrimary.primary : null;
+  const selectedHereArr = panel.selectedPrimaries.filter((s) => s.regionId === regionId);
+  const selectedHere = selectedHereArr.length === 1 ? selectedHereArr[0].primary : null;
+  const hasSelectionHere = selectedHereArr.length > 0;
 
-  if (clearPrimary) clearPrimary.hidden = !selectedHere;
+  if (clearPrimary) clearPrimary.hidden = !hasSelectionHere;
   if (primaryHint) {
-    const selectedRow = selectedHere
-      ? bundle.primarySummary.find((row) => row[primaryTier] === selectedHere)
-      : null;
-    const selectedLabel = selectedHere
-      ? unitDisplayName(selectedRow, primaryTier, selectedHere)
-      : null;
-    primaryHint.textContent = selectedLabel
-      ? `${selectedLabel} selected`
-      : `Click a ${primaryTier} to drill down`;
+    if (selectedHereArr.length > 1) {
+      primaryHint.textContent = `${selectedHereArr.length} ${tierTitle(primaryTier, { plural: true })} selected — click to deselect`;
+    } else if (selectedHere) {
+      const selectedRow = bundle.primarySummary.find((row) => row[primaryTier] === selectedHere);
+      const selectedLabel = unitDisplayName(selectedRow, primaryTier, selectedHere);
+      primaryHint.textContent = `${selectedLabel} selected`;
+    } else {
+      primaryHint.textContent = `Click a ${primaryTier} to drill down`;
+    }
   }
 
   if (!secondaryTier) return;
@@ -901,28 +1081,32 @@ function updateChartHeaders(panel, bundle, secondaryRows) {
   const clearSecondary = panel.root.querySelector(`[data-clear-secondary="${regionId}"]`);
   const secondaryTitle = panel.root.querySelector(`[data-secondary-title="${regionId}"]`);
   const secondaryHint = panel.root.querySelector(`[data-secondary-hint="${regionId}"]`);
-  if (secondaryBlock) secondaryBlock.hidden = !selectedHere;
-  if (clearSecondary) clearSecondary.hidden = !panel.selectedSecondary || panel.selectedSecondary.regionId !== regionId;
-  if (!selectedHere) return;
-  const selectedTown =
-    panel.selectedSecondary?.regionId === regionId ? panel.selectedSecondary.secondary : null;
-  const selectedPrimaryLabel = unitDisplayName(
-    bundle.primarySummary.find((row) => row[primaryTier] === selectedHere),
-    primaryTier,
-    selectedHere,
-  );
+  if (secondaryBlock) secondaryBlock.hidden = !hasSelectionHere;
+  const selectedSecHere = panel.selectedSecondaries.filter((s) => s.regionId === regionId);
+  if (clearSecondary) clearSecondary.hidden = selectedSecHere.length === 0;
+  if (!hasSelectionHere) return;
+  const selectedTown = selectedSecHere.length === 1 ? selectedSecHere[0].secondary : null;
+  const selectedPrimaryLabel = selectedHere
+    ? unitDisplayName(
+      bundle.primarySummary.find((row) => row[primaryTier] === selectedHere),
+      primaryTier,
+      selectedHere,
+    )
+    : `${selectedHereArr.length} ${tierTitle(primaryTier, { plural: true })}`;
   if (secondaryTitle) {
-    secondaryTitle.textContent = selectedTown
-      ? `${tierTitle(secondaryTier, { plural: true })} · ${selectedTown}`
-      : `${tierTitle(secondaryTier, { plural: true })} · ${selectedPrimaryLabel}`;
+    secondaryTitle.textContent = selectedSecHere.length > 1
+      ? `${tierTitle(secondaryTier, { plural: true })} · ${selectedSecHere.length} selected`
+      : selectedTown
+        ? `${tierTitle(secondaryTier, { plural: true })} · ${selectedTown}`
+        : `${tierTitle(secondaryTier, { plural: true })} · ${selectedPrimaryLabel}`;
   }
   if (!secondaryRows.length) {
     if (secondaryHint) secondaryHint.textContent = "No stations for this filter";
     return;
   }
   if (secondaryHint) {
-    secondaryHint.textContent = selectedTown
-      ? `${tierTitle(secondaryTier)} selected — use Clear to zoom back out`
+    secondaryHint.textContent = selectedSecHere.length
+      ? `${selectedSecHere.length === 1 ? tierTitle(secondaryTier) : `${selectedSecHere.length} ${tierTitle(secondaryTier, { plural: true })}`} selected — use Clear to zoom back out`
       : `Click a ${secondaryTier} to see its stations`;
   }
 }
@@ -932,8 +1116,8 @@ function drawRegionCharts(panel, bundle) {
   const primaryTier = bundle.config.tiers[0];
   const secondaryTier = bundle.config.tiers[1];
   const stationTypes = bundle.config.station_types;
-  const selectedPrimary =
-    panel.selectedPrimary?.regionId === regionId ? panel.selectedPrimary.primary : null;
+  const selectedPrimariesHere = panel.selectedPrimaries.filter((s) => s.regionId === regionId);
+  const selectedPrimaryIds = new Set(selectedPrimariesHere.map((s) => s.primary));
   const primaryRows = sortedRows(filteredPrimarySummary(bundle), app.stationType);
   const secondaryRows = secondaryRowsFor(panel, bundle);
   updateChartHeaders(panel, bundle, secondaryRows);
@@ -958,7 +1142,7 @@ function drawRegionCharts(panel, bundle) {
     chartRef: primaryRef,
     rows: primaryRows,
     labelKey: primaryTier,
-    selectedLabel: selectedPrimary,
+    selectedIds: selectedPrimaryIds,
     onBarClick: (name) => selectPrimary(panel, regionId, primaryTier, name),
     stationType: app.stationType,
     stationTypes,
@@ -968,7 +1152,7 @@ function drawRegionCharts(panel, bundle) {
   const secondaryRef = panel.charts[`secondary:${regionId}`];
   const secondaryCanvas = panel.root.querySelector(`[data-secondary-canvas="${regionId}"]`);
   const secondaryBox = panel.root.querySelector(`[data-secondary-box="${regionId}"]`);
-  if (!selectedPrimary) {
+  if (!selectedPrimariesHere.length) {
     secondaryRef.chart?.destroy();
     secondaryRef.chart = null;
     return;
@@ -979,16 +1163,21 @@ function drawRegionCharts(panel, bundle) {
     secondaryBox.style.height = "48px";
     return;
   }
-  const selectedSecondary =
-    panel.selectedSecondary?.regionId === regionId ? panel.selectedSecondary.secondary : null;
+  const selectedSecsHere = panel.selectedSecondaries.filter((s) => s.regionId === regionId);
+  const selectedSecondaryIds = new Set(selectedSecsHere.map((s) => `${s.primary}\0${s.secondary}`));
+  const multiPrimary = selectedPrimariesHere.length > 1;
   drawBarChart({
     canvas: secondaryCanvas,
     box: secondaryBox,
     chartRef: secondaryRef,
     rows: secondaryRows,
     labelKey: secondaryTier,
-    selectedLabel: selectedSecondary,
-    onBarClick: (name) => selectSecondary(panel, regionId, primaryTier, selectedPrimary, secondaryTier, name),
+    idFn: (row) => `${row[primaryTier]}\0${row[secondaryTier]}`,
+    labelFn: multiPrimary
+      ? (row) => `${unitDisplayName(row, secondaryTier)} (${unitDisplayName(row, primaryTier)})`
+      : (row) => unitDisplayName(row, secondaryTier),
+    selectedIds: selectedSecondaryIds,
+    onBarClick: (_id, row) => selectSecondary(panel, regionId, primaryTier, row[primaryTier], secondaryTier, row[secondaryTier]),
     stationType: app.stationType,
     stationTypes,
   });
@@ -1002,13 +1191,17 @@ function renderCandidateSpacing(panel) {
   block.hidden = !show;
   if (!show) {
     panel.focusedCandidateId = null;
+    
     return;
   }
   if (panel.focusedCandidateId && !rows.some((row) => row.candidate.station_id === panel.focusedCandidateId)) {
     panel.focusedCandidateId = null;
   }
   const hint = block.querySelector("[data-spacing-hint]");
-  if (hint) hint.textContent = `Closest pair ${formatKm(rows[0].distanceKm)}`;
+  if (hint) {
+    const avgM = rows.reduce((s, r) => s + r.roadM, 0) / rows.length;
+    hint.textContent = `Average spacing ${formatM(avgM)}`;
+  }
   const list = block.querySelector("[data-spacing-list]");
   list.innerHTML = rows.map((row) => {
     const on = row.candidate.station_id === panel.focusedCandidateId;
@@ -1016,7 +1209,7 @@ function renderCandidateSpacing(panel) {
       `<li>` +
       `<button type="button" class="spacing-row${on ? " is-on" : ""}" data-spacing-id="${escapeHtml(row.candidate.station_id)}" aria-pressed="${on}">` +
       `<span class="spacing-name">${escapeHtml(candidatePinName(row.candidate))}</span>` +
-      `<span class="spacing-km">${formatKm(row.distanceKm)}</span>` +
+      `<span class="spacing-km">${formatM(row.roadM)}</span>` +
       `<span class="spacing-near">from ${escapeHtml(candidatePinName(row.nearest))}</span>` +
       `</button></li>`
     );
@@ -1028,6 +1221,7 @@ function renderCandidateSpacing(panel) {
       refreshPanel(panel);
     });
   });
+  
 }
 
 function refreshPanel(panel) {
@@ -1047,46 +1241,61 @@ function refreshPanel(panel) {
 
 function selectPrimary(panel, regionId, primaryTier, name) {
   panel.focusedCandidateId = null;
-  if (panel.selectedPrimary?.regionId === regionId && panel.selectedPrimary?.primary === name) {
-    panel.selectedPrimary = null;
-    panel.selectedSecondary = null;
+  const idx = panel.selectedPrimaries.findIndex(
+    (s) => s.regionId === regionId && s.primary === name
+  );
+  if (idx >= 0) {
+    // Deselect: remove from array and clear any secondaries for this primary
+    panel.selectedPrimaries.splice(idx, 1);
+    panel.selectedSecondaries = panel.selectedSecondaries.filter(
+      (s) => !(s.regionId === regionId && s.primary === name)
+    );
   } else {
-    panel.selectedPrimary = { regionId, primary: name, primaryTier };
-    panel.selectedSecondary = null;
+    panel.selectedPrimaries.push({ regionId, primary: name, primaryTier });
+    // Clear secondaries when adding a new primary selection
+    panel.selectedSecondaries = panel.selectedSecondaries.filter(
+      (s) => s.regionId !== regionId
+    );
   }
   refreshPanel(panel);
   updateGlobalStats();
+  renderKpiTable();
 }
 
 function selectSecondary(panel, regionId, primaryTier, primary, secondaryTier, name) {
   panel.focusedCandidateId = null;
-  if (panel.selectedSecondary?.regionId === regionId && panel.selectedSecondary?.secondary === name) {
-    panel.selectedSecondary = null;
+  const idx = panel.selectedSecondaries.findIndex(
+    (s) => s.regionId === regionId && s.primary === primary && s.secondary === name
+  );
+  if (idx >= 0) {
+    panel.selectedSecondaries.splice(idx, 1);
   } else {
-    panel.selectedSecondary = { regionId, primary, secondary: name, secondaryTier };
-    panel.selectedPrimary = { regionId, primary, primaryTier };
+    panel.selectedSecondaries.push({ regionId, primary, secondary: name, secondaryTier });
+    // Ensure the parent primary is selected
+    if (!panel.selectedPrimaries.some((s) => s.regionId === regionId && s.primary === primary)) {
+      panel.selectedPrimaries.push({ regionId, primary, primaryTier });
+    }
   }
   refreshPanel(panel);
   updateGlobalStats();
+  renderKpiTable();
 }
 
 function bindPanelControls(panel) {
   for (const bundle of panel.bundles) {
     const regionId = bundle.config.region_id;
     panel.root.querySelector(`[data-clear-primary="${regionId}"]`)?.addEventListener("click", () => {
-      if (panel.selectedPrimary?.regionId === regionId) {
-        panel.selectedPrimary = null;
-        panel.selectedSecondary = null;
-        refreshPanel(panel);
-        updateGlobalStats();
-      }
+      panel.selectedPrimaries = panel.selectedPrimaries.filter((s) => s.regionId !== regionId);
+      panel.selectedSecondaries = panel.selectedSecondaries.filter((s) => s.regionId !== regionId);
+      refreshPanel(panel);
+      updateGlobalStats();
+      renderKpiTable();
     });
     panel.root.querySelector(`[data-clear-secondary="${regionId}"]`)?.addEventListener("click", () => {
-      if (panel.selectedSecondary?.regionId === regionId) {
-        panel.selectedSecondary = null;
-        refreshPanel(panel);
-        updateGlobalStats();
-      }
+      panel.selectedSecondaries = panel.selectedSecondaries.filter((s) => s.regionId !== regionId);
+      refreshPanel(panel);
+      updateGlobalStats();
+      renderKpiTable();
     });
   }
 }
@@ -1095,6 +1304,11 @@ function regionChartsHtml(bundle, { showRegionTitle }) {
   const regionId = bundle.config.region_id;
   const primaryTier = bundle.config.tiers[0];
   const secondaryTier = bundle.config.tiers[1];
+  const isSwap = isSwapOverlay(bundle);
+  const covCfg = getCoverageConfig(bundle);
+  const chartLabel = isSwap
+    ? covCfg.primary_chart_label
+    : tierTitle(primaryTier, { plural: true });
   const title = showRegionTitle
     ? `<h2 class="region-charts-title">${bundle.config.display_name}</h2>`
     : "";
@@ -1110,19 +1324,100 @@ function regionChartsHtml(bundle, { showRegionTitle }) {
       `</section>`
     )
     : "";
+
+  let swapNotesHtml = "";
+  if (isSwap) {
+    const rows = bundle.primarySummary || [];
+    const arcRow = rows.find((r) => r.operator === "ARC Ride");
+    let arcCabinets = 0;
+    if (arcRow && arcRow.cabinet_count !== undefined && arcRow.cabinet_count !== null) {
+      arcCabinets = arcRow.cabinet_count;
+    } else {
+      const arcStations = (bundle.stations || []).filter((s) => s.operator === "ARC Ride");
+      arcCabinets = arcStations.reduce((acc, s) => acc + (parseInt(s.cabinet_count, 10) || 0), 0);
+    }
+    swapNotesHtml =
+      `<div class="chart-capacity-note">` +
+      `<p class="chart-note">${escapeHtml(covCfg.capacity_note)}</p>` +
+      `<p class="chart-cabinets">ARC Ride registered cabinets: <strong>${escapeHtml(String(arcCabinets))}</strong></p>` +
+      `</div>`;
+  }
+
   return (
     `<div class="region-charts" data-region-charts="${regionId}">` +
     title +
-    `<section class="chart-block" aria-label="Stations by ${primaryTier}">` +
+    `<section class="chart-block" aria-label="${escapeHtml(chartLabel)}">` +
     `<div class="chart-block-head">` +
-    `<h2>${tierTitle(primaryTier, { plural: true })}</h2>` +
+    `<h2>${escapeHtml(chartLabel)}</h2>` +
     `<p class="chart-hint" data-primary-hint="${regionId}">Click a ${primaryTier} to drill down</p>` +
-    `<button type="button" class="chart-clear" data-clear-primary="${regionId}" hidden>Clear</button>` +
+    `<button type="button" class="chart-clear" data-clear-primary="${regionId}" hidden>Clear selection</button>` +
     `</div>` +
     `<div class="chart-scroll"><div data-primary-box="${regionId}"><canvas data-primary-canvas="${regionId}"></canvas></div></div>` +
+    swapNotesHtml +
     `</section>` +
     secondary +
     `</div>`
+  );
+}
+
+function coveragePanelHtml(bundle) {
+  if (!isSwapOverlay(bundle)) return "";
+  const rows = bundle.primarySummary || [];
+  const today = new Date();
+  const covCfg = getCoverageConfig(bundle);
+  const staleDays = covCfg.staleness_warning_days;
+  const staleThresholdMs = staleDays * 24 * 60 * 60 * 1000;
+
+  const operatorRows = rows.map((row) => {
+    const op = row.operator || "Unknown";
+    const meta = operatorMeta(op);
+    const count = row.total_count || 0;
+    const asOf = row.retrieved_on || "";
+
+    let staleWarning = "";
+    if (asOf) {
+      const retrievedDate = new Date(asOf);
+      if (!isNaN(retrievedDate.getTime())) {
+        const diffMs = today.getTime() - retrievedDate.getTime();
+        if (diffMs > staleThresholdMs) {
+          staleWarning = `<span class="coverage-stale">⚠ Data older than ${staleDays} days</span>`;
+        }
+      }
+    }
+
+    return (
+      `<div class="coverage-row">` +
+      `<span class="coverage-op" style="color:${meta.color}">${escapeHtml(op)}</span>` +
+      `<span class="coverage-count">${count} sites mapped</span>` +
+      (asOf ? `<span class="coverage-asof">(as of ${escapeHtml(asOf)})</span>` : "") +
+      staleWarning +
+      `</div>`
+    );
+  }).join("");
+
+  const spiroRow = rows.find((r) => r.operator === "Spiro");
+  const m = spiroRow ? (spiroRow.total_count || 0) : 0;
+  const k = spiroRow ? (spiroRow.excluded_invalid_coordinates ?? 0) : 0;
+  const n = covCfg.spiro_map_listed?.count ?? "[N]";
+  const dateRead = covCfg.spiro_map_listed?.date ?? "[date]";
+
+  const spiroStatement = `Spiro's own map lists ${escapeHtml(String(n))} swap stations (${escapeHtml(String(dateRead))}), ${escapeHtml(String(m))} are shown, and ${escapeHtml(String(k))} were excluded for invalid coordinates.`;
+  const spiroCoverageText =
+    `<div class="coverage-reported">` +
+    `<span class="coverage-reported-main">${spiroStatement}</span>` +
+    `</div>`;
+
+  return (
+    `<section class="chart-block coverage-panel" aria-label="Coverage and limits">` +
+    `<div class="chart-block-head">` +
+    `<h2>Coverage &amp; Limits</h2>` +
+    `</div>` +
+    `<div class="coverage-content">` +
+    `<div class="coverage-operators">${operatorRows}</div>` +
+    spiroCoverageText +
+    `<p class="coverage-disclaimer">This data has no status or live availability.</p>` +
+    `</div>` +
+    `</section>`
   );
 }
 
@@ -1134,9 +1429,13 @@ function buildPanelElement(panelSpecs, { showLocalStats, showRegionTitles }) {
   const localStats = showLocalStats
     ? `<section class="panel-stats stats" aria-label="${titleNames} totals">${statsHtml(stationTypes, tierTitle(primaryTier, { plural: true }))}</section>`
     : "";
+  const bundles = configs.map((config) => app.regionData.get(config.region_id));
+  const isSwap = configs.some(isSwapOverlay);
+  const initialLegend = isSwap ? swapLegendHtml(bundles) : legendHtml(stationTypes);
   const charts = configs.map((config) => {
     const bundle = app.regionData.get(config.region_id);
-    return regionChartsHtml(bundle, { showRegionTitle: showRegionTitles });
+    const coverageHtml = isSwapOverlay(bundle) ? coveragePanelHtml(bundle) : "";
+    return coverageHtml + regionChartsHtml(bundle, { showRegionTitle: showRegionTitles });
   }).join("");
   const section = document.createElement("section");
   section.className = "region-panel";
@@ -1155,7 +1454,7 @@ function buildPanelElement(panelSpecs, { showLocalStats, showRegionTitles }) {
     `<div class="spacing-scroll"><ul class="spacing-list" data-spacing-list></ul></div>` +
     `</section>` +
     `${charts}</div>` +
-    `<ul class="legend">${legendHtml(stationTypes)}</ul>` +
+    `<ul class="legend">${initialLegend}</ul>` +
     `</aside>` +
     `</main>`;
   return section;
@@ -1182,8 +1481,8 @@ function mountPanel(panelSpecs, options) {
     candidateLayer: null,
     spacingLinkLayer: null,
     boundaryRenderer: null,
-    selectedPrimary: null,
-    selectedSecondary: null,
+    selectedPrimaries: [],
+    selectedSecondaries: [],
     focusedCandidateId: null,
     localStats: root.querySelector(".panel-stats"),
     resizeObserver: null,
@@ -1196,7 +1495,7 @@ function mountPanel(panelSpecs, options) {
   const basemap = L.maplibreGL({ style: BASEMAP_STYLE }).addTo(panel.map);
   panel.map.attributionControl.setPrefix(false);
   panel.map.attributionControl.addAttribution(
-    '<a href="https://openfreemap.org/" target="_blank" rel="noopener noreferrer">OpenFreeMap</a> © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'
+    '<a href="https://openfreemap.org/" target="_blank" rel="noopener noreferrer">OpenFreeMap</a> © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> · Road distances: <a href="https://project-osrm.org/" target="_blank" rel="noopener noreferrer">OSRM</a>'
   );
 
   bindPanelControls(panel);
@@ -1210,10 +1509,11 @@ function mountPanel(panelSpecs, options) {
   };
 
   panel.resizeObserver = new ResizeObserver(() => {
-    syncMapViewport(panel, !panel.selectedPrimary && !panel.selectedSecondary);
+    syncMapViewport(panel, !panel.selectedPrimaries.length && !panel.selectedSecondaries.length);
   });
   panel.resizeObserver.observe(mapEl);
 
+  paint();
   const glMap = basemap.getMaplibreMap?.();
   if (glMap?.loaded?.()) paint();
   else if (glMap?.once) glMap.once("load", paint);
@@ -1257,7 +1557,10 @@ async function updateBrand(configs) {
     updated.textContent = "";
     return;
   }
-  const source = datasetLabel(config);
+  let source = datasetLabel(config);
+  if (app.manufacturer && app.manufacturer !== MANUFACTURER_ALL) {
+    source = app.manufacturer;
+  }
   document.getElementById("brand-eyebrow").textContent = source
     ? `${source} · ${config.display_name}`
     : config.display_name;
@@ -1299,6 +1602,8 @@ function renderCandidateToggle() {
     app.showCandidates = !app.showCandidates;
     renderCandidateToggle();
     for (const panel of app.panels) refreshPanel(panel);
+    updateGlobalStats();
+    renderKpiTable();
   });
 }
 
@@ -1323,12 +1628,13 @@ function renderTypeToggles(stationTypes) {
       renderTypeToggles(unionStationTypes(selectedConfigs()));
       renderManufacturerSelect();
       for (const panel of app.panels) {
-        if (panel.selectedSecondary && !filteredStations(panel).length) {
-          panel.selectedSecondary = null;
+        if (panel.selectedSecondaries.length && !filteredStations(panel).length) {
+          panel.selectedSecondaries = [];
         }
         refreshPanel(panel);
       }
       updateGlobalStats();
+      renderKpiTable();
     });
   });
 }
@@ -1337,6 +1643,8 @@ function orderedRegions() {
   return [...app.manifest.regions].sort((a, b) => {
     if (a.region_id === "kenya") return -1;
     if (b.region_id === "kenya") return 1;
+    if (a.region_id === "kenya_swap") return -1;
+    if (b.region_id === "kenya_swap") return 1;
     return a.display_name.localeCompare(b.display_name);
   });
 }
@@ -1350,21 +1658,26 @@ function renderManufacturerSelect() {
     root.innerHTML = "";
     return;
   }
+  const isSwap = selectedConfigs().some(isSwapOverlay);
+  const labelText = isSwap ? "Operator" : "Manufacturer";
+  const allText = isSwap ? "All operators" : "All manufacturers";
   const options = [
-    `<option value="${MANUFACTURER_ALL}"${app.manufacturer === MANUFACTURER_ALL ? " selected" : ""}>All manufacturers</option>`,
+    `<option value="${MANUFACTURER_ALL}"${app.manufacturer === MANUFACTURER_ALL ? " selected" : ""}>${allText}</option>`,
     ...operators.map((name) => (
       `<option value="${escapeHtml(name)}"${app.manufacturer === name ? " selected" : ""}>${escapeHtml(name)}</option>`
     )),
   ];
   root.hidden = false;
   root.innerHTML =
-    `<label class="region-select-label" for="manufacturer-select">Manufacturer</label>` +
-    `<select id="manufacturer-select" class="region-select" aria-label="Manufacturer">${options.join("")}</select>`;
+    `<label class="region-select-label" for="manufacturer-select">${labelText}</label>` +
+    `<select id="manufacturer-select" class="region-select" aria-label="${labelText}">${options.join("")}</select>`;
   root.querySelector("#manufacturer-select").addEventListener("change", (event) => {
     applyManufacturerChoice(event.target.value);
     renderManufacturerSelect();
+    updateBrand(selectedConfigs());
     for (const panel of app.panels) refreshPanel(panel);
     updateGlobalStats();
+    renderKpiTable();
   });
 }
 
@@ -1410,6 +1723,129 @@ async function renderDashboard() {
     { showLocalStats: false, showRegionTitles: false }
   );
   updateGlobalStats();
+  renderKpiTable();
+}
+
+
+// ---------------------------------------------------------------------------
+// KPI Table (item 2)
+// ---------------------------------------------------------------------------
+
+function kpiTableModel(bundle) {
+  const regionId = bundle.config.region_id;
+  const primaryTier = bundle.config.tiers[0];
+  const secondaryTier = bundle.config.tiers[1];
+  const panel = app.panels[0];
+
+  if (!panel) return { unitHeader: "Region", operators: [], rows: [] };
+
+  const selectedPrimariesHere = panel.selectedPrimaries.filter((s) => s.regionId === regionId);
+  const selectedSecondariesHere = panel.selectedSecondaries.filter((s) => s.regionId === regionId);
+
+  let unitHeader;
+  let units;
+  if (selectedSecondariesHere.length && secondaryTier) {
+    unitHeader = tierTitle(secondaryTier);
+    const multiPrimary = selectedPrimariesHere.length > 1;
+    units = selectedSecondariesHere.map(({ primary, secondary, secondaryTier: st }) => {
+      const props = bundle.secondarySummary.find(
+        (r) => r[primaryTier] === primary && r[st] === secondary
+      );
+      let label = unitDisplayName(props, st, secondary);
+      if (multiPrimary) {
+        const primaryProps = bundle.primarySummary.find((r) => r[primaryTier] === primary);
+        label = `${label} (${unitDisplayName(primaryProps, primaryTier, primary)})`;
+      }
+      return {
+        label,
+        filterFn: (s) => s[primaryTier] === primary && s[st] === secondary,
+      };
+    });
+  } else if (selectedPrimariesHere.length) {
+    unitHeader = tierTitle(primaryTier);
+    units = selectedPrimariesHere.map(({ primary, primaryTier: pt }) => {
+      const props = bundle.primarySummary.find((r) => r[pt] === primary);
+      return {
+        label: unitDisplayName(props, pt, primary),
+        filterFn: (s) => s[pt] === primary,
+      };
+    });
+  } else {
+    unitHeader = "Region";
+    units = [{ label: bundle.config.display_name, filterFn: () => true }];
+  }
+
+  // Same filters as the map: type filter + manufacturer picker.
+  const visible = bundle.stations.filter(
+    (s) => (app.stationType === "all" || s.station_type === app.stationType) && matchesManufacturer(s)
+  );
+  // One column per manufacturer present in the region (just one if the picker is set).
+  const operators = [...new Set(visible.map((s) => s.operator).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b));
+
+  const rows = units.map(({ label, filterFn }) => {
+    const subset = visible.filter(filterFn);
+    const counts = Object.fromEntries(
+      operators.map((op) => [op, subset.filter((s) => s.operator === op).length])
+    );
+    return { label, counts, total: subset.length };
+  });
+  return { unitHeader, operators, rows };
+}
+
+function renderKpiTable() {
+  const root = document.getElementById("kpi-table");
+  if (!root) return;
+  const hide = () => {
+    root.hidden = true;
+    root.innerHTML = "";
+  };
+
+  const configs = selectedConfigs();
+  const bundle = configs.length ? app.regionData.get(configs[0].region_id) : null;
+  if (!bundle) return hide();
+
+  const { unitHeader, operators, rows } = kpiTableModel(bundle);
+  if (!rows.length) return hide();
+
+  // With a single manufacturer the Total column would just repeat it.
+  const single = operators.length === 1;
+  const opHeads = operators.map((op) => `<th class="kpi-th">${escapeHtml(op)}</th>`).join("");
+  const totalHead = single ? "" : `<th class="kpi-th kpi-th-total">Total</th>`;
+  const header =
+    `<tr><th class="kpi-th kpi-th-unit">${escapeHtml(unitHeader)}</th>${opHeads}${totalHead}</tr>`;
+
+  if (rows.every((r) => r.total === 0)) {
+    root.hidden = false;
+    root.innerHTML =
+      `<table class="kpi-table"><thead>${header}</thead><tbody><tr><td class="kpi-empty" ` +
+      `colspan="${operators.length + (single ? 1 : 2)}">No stations for this filter</td></tr></tbody></table>`;
+    return;
+  }
+
+  const cells = (counts, total, extra = "") =>
+    operators.map((op) => `<td class="kpi-td kpi-td-count${extra}">${counts[op]}</td>`).join("") +
+    (single ? "" : `<td class="kpi-td kpi-td-total${extra}">${total}</td>`);
+
+  const body = rows
+    .map(({ label, counts, total }) =>
+      `<tr><td class="kpi-td kpi-td-unit">${escapeHtml(label)}</td>${cells(counts, total)}</tr>`)
+    .join("");
+
+  let totalRow = "";
+  if (rows.length > 1) {
+    const sums = Object.fromEntries(
+      operators.map((op) => [op, rows.reduce((n, r) => n + r.counts[op], 0)])
+    );
+    const grand = rows.reduce((n, r) => n + r.total, 0);
+    totalRow =
+      `<tr class="kpi-total-row"><td class="kpi-td kpi-td-unit kpi-td-sum">Total</td>` +
+      `${cells(sums, grand, " kpi-td-sum")}</tr>`;
+  }
+
+  root.hidden = false;
+  root.innerHTML =
+    `<table class="kpi-table"><thead>${header}</thead><tbody>${body}${totalRow}</tbody></table>`;
 }
 
 async function main() {

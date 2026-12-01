@@ -516,7 +516,7 @@ CONFIG = RegionConfig(
     station_type_map=STATION_TYPE_MAP,
     geocode_country_hint="Kenya",
     dataset_source="zeno_earth",
-    dataset_source_label="Zeno Moto",
+    dataset_source_label="Zeno Moto, Spiro, ARC Ride",
     station_source=ZenoStationSource(),
     boundary_source=KenyaBoundarySource(),
 )
